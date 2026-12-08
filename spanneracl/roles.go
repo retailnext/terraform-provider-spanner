@@ -4,12 +4,16 @@ package spanneracl
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 
 	"cloud.google.com/go/spanner"
 	databasepb "cloud.google.com/go/spanner/admin/database/apiv1/databasepb"
 	"google.golang.org/api/iterator"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // GetRole looks up a database role by name via INFORMATION_SCHEMA.ROLES.
@@ -85,22 +89,73 @@ func (c *Client) DeleteRole(ctx context.Context, role Role) error {
 // whole request with nothing applied - but statements are then applied "in
 // order but not necessarily all at once", and if one fails at execution time
 // the rest are cancelled while the ones before it stay applied.
+//
+// There is no transactional alternative. GRANT/REVOKE are DDL
+// (https://docs.cloud.google.com/spanner/docs/fgac-about), and Spanner
+// rejects DDL in a read-write transaction. The read
+// of the current grants couldn't join such a transaction either, since
+// INFORMATION_SCHEMA can't be queried in a read-write transaction.
+//
+// Each request carries a unique operation_id, so its long-running operation
+// can be looked up by name (<database>/operations/<operation_id>) when the
+// submit call fails without a definite answer
 func (c *Client) updateDatabaseDdl(ctx context.Context, statements ...string) error {
-	op, err := c.AdminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
-		Database:   c.DatabasePath,
-		Statements: statements,
-	})
+	operationID, err := newOperationID()
 	if err != nil {
-		return fmt.Errorf("failed to submit ddl statements %q: %w", statements, err)
+		return err
+	}
+	return c.updateDatabaseDdlWithOperationID(ctx, operationID, statements...)
+}
+
+// updateDatabaseDdlWithOperationID is updateDatabaseDdl with a caller-chosen
+// operation_id.
+func (c *Client) updateDatabaseDdlWithOperationID(ctx context.Context, operationID string, statements ...string) error {
+	op, submitErr := c.AdminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
+		Database:    c.DatabasePath,
+		Statements:  statements,
+		OperationId: operationID,
+	})
+	if submitErr != nil {
+		op = c.AdminClient.UpdateDatabaseDdlOperation(c.DatabasePath + "/operations/" + operationID)
+		// Poll also fails for an operation that exists and has failed
+		if lookupErr := op.Poll(ctx); lookupErr != nil && !op.Done() {
+			if status.Code(lookupErr) == codes.NotFound && isDefiniteRejection(submitErr) {
+				return fmt.Errorf("failed to submit ddl statements %q: %w", statements, submitErr)
+			}
+			return fmt.Errorf("failed to submit ddl statements %q as operation %s: %w: %w (operation lookup: %v)",
+				statements, op.Name(), ErrDDLMayBePartiallyApplied, submitErr, lookupErr)
+		}
 	}
 
-	// A submit error means the request was rejected before being enqueued, so
-	// nothing in it was applied. A Wait error can come after some leading
-	// statements already committed, so mark it with ErrDDLMayBePartiallyApplied.
+	// A Wait error can come after some leading statements already committed,
+	// or because ctx ended while the operation keeps running server-side.
 	if err := op.Wait(ctx); err != nil {
-		return fmt.Errorf("failed to apply ddl statements %q: %w: %w",
-			statements, ErrDDLMayBePartiallyApplied, err)
+		return fmt.Errorf("failed to apply ddl statements %q as operation %s: %w: %w",
+			statements, op.Name(), ErrDDLMayBePartiallyApplied, err)
 	}
 
 	return nil
+}
+
+// newOperationID returns a random operation_id.
+func newOperationID() (string, error) {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return "", fmt.Errorf("failed to generate ddl operation id: %w", err)
+	}
+	return "tfspanner_" + hex.EncodeToString(b), nil
+}
+
+// isDefiniteRejection reports whether a submit error is the server refusing
+// the request, as opposed to an error that leaves open whether the request
+// was accepted (Unavailable, DeadlineExceeded, Canceled, Unknown, Internal,
+// and AlreadyExists, which means an earlier attempt was accepted).
+func isDefiniteRejection(err error) bool {
+	switch status.Code(err) {
+	case codes.InvalidArgument, codes.FailedPrecondition, codes.NotFound, codes.PermissionDenied,
+		codes.Unauthenticated, codes.OutOfRange, codes.Unimplemented, codes.ResourceExhausted:
+		return true
+	default:
+		return false
+	}
 }

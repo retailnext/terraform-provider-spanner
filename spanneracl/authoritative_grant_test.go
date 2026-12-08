@@ -494,3 +494,135 @@ func TestCheckResourceExistsCaseMismatch(t *testing.T) {
 	assert.ErrorIs(t, err, ErrResourceNotFound)
 	assert.NotContains(t, err.Error(), `found "`)
 }
+
+// TestReconcileStatements covers the revoke/grant diff without a database:
+// each case gives the current grants and the desired ones and checks the exact
+// statements, in order.
+func TestReconcileStatements(t *testing.T) {
+	table := ParsedIdentifier{ResourceType: "TABLE", ResourceName: "orders", Original: "orders"}
+	set := func(privileges ...string) map[string]bool {
+		m := make(map[string]bool)
+		for _, p := range privileges {
+			m[p] = true
+		}
+		return m
+	}
+
+	tests := []struct {
+		name       string
+		id         ParsedIdentifier
+		tableLevel map[string][]string
+		columns    map[string]map[string][]string
+		desired    map[string]map[string]bool
+		want       []string
+	}{
+		{
+			name:       "no change",
+			id:         table,
+			tableLevel: map[string][]string{"reader": {"SELECT"}},
+			desired:    map[string]map[string]bool{"reader": set("SELECT")},
+			want:       nil,
+		},
+		{
+			name:       "add",
+			id:         table,
+			tableLevel: map[string][]string{"reader": {"SELECT"}},
+			desired:    map[string]map[string]bool{"reader": set("SELECT"), "writer": set("UPDATE", "INSERT")},
+			want: []string{
+				"GRANT INSERT ON TABLE `orders` TO ROLE `writer`",
+				"GRANT UPDATE ON TABLE `orders` TO ROLE `writer`",
+			},
+		},
+		{
+			name:       "remove",
+			id:         table,
+			tableLevel: map[string][]string{"reader": {"SELECT", "INSERT"}, "writer": {"DELETE"}},
+			desired:    map[string]map[string]bool{"reader": set("SELECT")},
+			want: []string{
+				"REVOKE INSERT ON TABLE `orders` FROM ROLE `reader`",
+				"REVOKE DELETE ON TABLE `orders` FROM ROLE `writer`",
+			},
+		},
+		{
+			name:    "role moves from column level to table level",
+			id:      table,
+			columns: map[string]map[string][]string{"reader": {"SELECT": {"name", "id"}}},
+			desired: map[string]map[string]bool{"reader": set("SELECT")},
+			want: []string{
+				"REVOKE SELECT(`id`, `name`) ON TABLE `orders` FROM ROLE `reader`",
+				"GRANT SELECT ON TABLE `orders` TO ROLE `reader`",
+			},
+		},
+		{
+			// The INSERT column rows can't be told apart from the ones the
+			// table-level INSERT implies, so they get no column-level REVOKE:
+			// revoking the table-level grant clears them.
+			name:       "column grant shadowed by a table grant",
+			id:         table,
+			tableLevel: map[string][]string{"reader": {"INSERT"}},
+			columns:    map[string]map[string][]string{"reader": {"INSERT": {"id", "name"}}},
+			desired:    map[string]map[string]bool{"reader": set("SELECT")},
+			want: []string{
+				"REVOKE INSERT ON TABLE `orders` FROM ROLE `reader`",
+				"GRANT SELECT ON TABLE `orders` TO ROLE `reader`",
+			},
+		},
+		{
+			name:       "empty bindings revoke everything",
+			id:         table,
+			tableLevel: map[string][]string{"reader": {"SELECT"}, "writer": {"INSERT"}},
+			columns: map[string]map[string][]string{
+				"reader":  {"SELECT": {"id", "name"}},
+				"auditor": {"UPDATE": {"name"}},
+			},
+			desired: nil,
+			want: []string{
+				"REVOKE UPDATE(`name`) ON TABLE `orders` FROM ROLE `auditor`",
+				"REVOKE SELECT ON TABLE `orders` FROM ROLE `reader`",
+				"REVOKE INSERT ON TABLE `orders` FROM ROLE `writer`",
+			},
+		},
+		{
+			name:       "phases in order, sorted by role then privilege",
+			id:         ParsedIdentifier{ResourceType: "TABLE", Schema: "sales", ResourceName: "orders", Original: "sales.orders"},
+			tableLevel: map[string][]string{"b": {"UPDATE", "DELETE"}, "a": {"SELECT", "INSERT"}},
+			columns: map[string]map[string][]string{
+				"d": {"UPDATE": {"name"}, "INSERT": {"id"}},
+				"c": {"SELECT": {"id"}},
+			},
+			desired: map[string]map[string]bool{"d": set("SELECT"), "c": set("UPDATE", "DELETE"), "a": set("SELECT")},
+			want: []string{
+				"REVOKE SELECT(`id`) ON TABLE `sales`.`orders` FROM ROLE `c`",
+				"REVOKE INSERT(`id`) ON TABLE `sales`.`orders` FROM ROLE `d`",
+				"REVOKE UPDATE(`name`) ON TABLE `sales`.`orders` FROM ROLE `d`",
+				"REVOKE INSERT ON TABLE `sales`.`orders` FROM ROLE `a`",
+				"REVOKE DELETE ON TABLE `sales`.`orders` FROM ROLE `b`",
+				"REVOKE UPDATE ON TABLE `sales`.`orders` FROM ROLE `b`",
+				"GRANT DELETE ON TABLE `sales`.`orders` TO ROLE `c`",
+				"GRANT UPDATE ON TABLE `sales`.`orders` TO ROLE `c`",
+				"GRANT SELECT ON TABLE `sales`.`orders` TO ROLE `d`",
+			},
+		},
+		{
+			name:       "view",
+			id:         ParsedIdentifier{ResourceType: "VIEW", ResourceName: "v", Original: "v"},
+			tableLevel: map[string][]string{"reader": {"SELECT"}},
+			desired:    map[string]map[string]bool{"writer": set("SELECT")},
+			want: []string{
+				"REVOKE SELECT ON VIEW `v` FROM ROLE `reader`",
+				"GRANT SELECT ON VIEW `v` TO ROLE `writer`",
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Map iteration order changes between runs, so repeat to catch
+			// any order that depends on it.
+			for range 20 {
+				got, err := reconcileStatements(tt.id, tt.tableLevel, tt.columns, tt.desired)
+				require.NoError(t, err)
+				require.Equal(t, tt.want, got)
+			}
+		})
+	}
+}

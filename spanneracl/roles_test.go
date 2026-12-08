@@ -18,7 +18,9 @@ import (
 	"google.golang.org/api/option"
 	"google.golang.org/api/option/internaloption"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -225,4 +227,44 @@ func TestUpdateDatabaseDdlExecutionFailureMayBePartiallyApplied(t *testing.T) {
 	require.ErrorIs(t, err, ErrDDLMayBePartiallyApplied)
 
 	assert.Equal(t, []string{"ddltest_00", "ddltest_dups"}, listDdlTestTables(t, client))
+}
+
+// TestUpdateDatabaseDdlReplayedRequest checks that a request sent again with
+// the same operation_id - what the client's own retry does after a lost
+// response - gets the outcome of the operation the first attempt started,
+// instead of an error or a second application.
+func TestUpdateDatabaseDdlReplayedRequest(t *testing.T) {
+	ctx := context.Background()
+	client := newTestClient(t)
+	statements := ddlTestTables(2)
+
+	require.NoError(t, client.updateDatabaseDdlWithOperationID(ctx, "ddltest_replay", statements...))
+
+	// The raw replay is refused because the operation_id is taken...
+	_, err := client.AdminClient.UpdateDatabaseDdl(ctx, &databasepb.UpdateDatabaseDdlRequest{
+		Database: client.DatabasePath, Statements: statements, OperationId: "ddltest_replay",
+	})
+	require.Equal(t, codes.AlreadyExists, status.Code(err), "%v", err)
+	// ...and updateDatabaseDdl turns that into the first attempt's result.
+	require.NoError(t, client.updateDatabaseDdlWithOperationID(ctx, "ddltest_replay", statements...))
+	assert.Equal(t, []string{"ddltest_00", "ddltest_01"}, listDdlTestTables(t, client))
+}
+
+// TestUpdateDatabaseDdlReplayedFailedRequest checks that replaying a request
+// whose operation failed at execution time reports that failure as
+// ErrDDLMayBePartiallyApplied.
+func TestUpdateDatabaseDdlReplayedFailedRequest(t *testing.T) {
+	ctx := context.Background()
+	client := newTestClient(t)
+	require.NoError(t, client.updateDatabaseDdl(ctx,
+		"CREATE TABLE `ddltest_dups` (id INT64, v INT64) PRIMARY KEY (id)"))
+	_, err := client.DataClient.Apply(ctx, []*spanner.Mutation{
+		spanner.Insert("ddltest_dups", []string{"id", "v"}, []any{1, 7}),
+		spanner.Insert("ddltest_dups", []string{"id", "v"}, []any{2, 7}),
+	})
+	require.NoError(t, err)
+	statement := "CREATE UNIQUE INDEX `ddltest_dups_v` ON `ddltest_dups` (v)"
+
+	require.ErrorIs(t, client.updateDatabaseDdlWithOperationID(ctx, "ddltest_replay_failed", statement), ErrDDLMayBePartiallyApplied)
+	require.ErrorIs(t, client.updateDatabaseDdlWithOperationID(ctx, "ddltest_replay_failed", statement), ErrDDLMayBePartiallyApplied)
 }

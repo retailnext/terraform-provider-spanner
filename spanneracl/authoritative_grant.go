@@ -23,6 +23,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -99,8 +100,8 @@ func ParseIdentifier(identifier string, resourceType string) (*ParsedIdentifier,
 // revokes every table-level grant not in bindings, and grants everything in
 // bindings that's missing. Each role may appear in at most one binding.
 //
-// Every GRANT/REVOKE is rendered up front and applied in order as a single
-// UpdateDatabaseDdl request via updateDatabaseDdl, so a statement the server
+// Every GRANT/REVOKE is rendered up front (reconcileStatements) and applied in
+// order as a single UpdateDatabaseDdl request via updateDatabaseDdl, so a statement the server
 // rejects up front (e.g. a GRANT to a role that does not exist) rejects the
 // whole reconciliation with nothing applied. That is NOT a transaction -
 // Spanner has no transactional DDL, and an execution-time failure leaves the
@@ -148,13 +149,51 @@ func (c *Client) ApplyAuthoritativeBinding(ctx context.Context, identifier strin
 	if err != nil {
 		return err
 	}
+	// Only tables have column-level grants.
+	var columnPerms map[string]map[string][]string
+	if parsedIdentifier.ResourceType == "TABLE" {
+		if columnPerms, err = c.queryColumnPrivileges(ctx, *parsedIdentifier); err != nil {
+			return err
+		}
+	}
 
-	// Collect every statement first, then apply them as one ordered sequence in
-	// a single updateDatabaseDdl request (see the doc comment above).
-	// Order matters: column-level revokes, then table-level revokes, then grants.
+	statements, err := reconcileStatements(*parsedIdentifier, currentPermsMap, columnPerms, desired)
+	if err != nil {
+		return err
+	}
+
+	if len(statements) == 0 {
+		return nil
+	}
+	return c.updateDatabaseDdl(ctx, statements...)
+}
+
+// reconcileStatements returns the GRANT/REVOKE statements that turn the current
+// grants on id into desired (role -> set of uppercase privileges), in the order
+// they must run. tableLevel is role -> privileges from TABLE_PRIVILEGES;
+// columns is role -> privilege -> columns, every row of COLUMN_PRIVILEGES
+// (see columnLevelOnly for how table-level rows in it are told apart).
+//
+//  1. REVOKE every column-level-only grant. An authoritative binding is
+//     table-level only, so these are never desired. They go first so a role
+//     moving from column-level to table-level ends with a clean table-level
+//     grant.
+//  2. REVOKE every table-level grant not in desired.
+//  3. GRANT every privilege in desired that's missing.
+//
+// Within each phase, statements are sorted by role and then by privilege, so
+// the same input always gives the same statements in the same order - and if
+// one fails at execution time, the same ones before it have landed.
+func reconcileStatements(id ParsedIdentifier, tableLevel map[string][]string, columns map[string]map[string][]string, desired map[string]map[string]bool) ([]string, error) {
 	var statements []string
-	addStatement := func(render func(Grant) (string, error), grant Grant) error {
-		stmt, err := render(grant)
+	add := func(render func(Grant) (string, error), role, privilege string, cols []string) error {
+		stmt, err := render(Grant{
+			RoleName:     role,
+			Privilege:    privilege,
+			ResourceType: id.ResourceType,
+			Resource:     id.Original,
+			Columns:      cols,
+		})
 		if err != nil {
 			return err
 		}
@@ -162,75 +201,39 @@ func (c *Client) ApplyAuthoritativeBinding(ctx context.Context, identifier strin
 		return nil
 	}
 
-	// Revoke every column-level grant on the table - an authoritative binding
-	// is table-level only, so any column-level grant is by definition not in
-	// the desired state. Done before the table-level diff so a role moving
-	// from column-level to table-level ends up with a clean table-level grant.
-	if parsedIdentifier.ResourceType == "TABLE" {
-		columnPerms, err := c.getColumnLevelOnlyPermissions(ctx, *parsedIdentifier, currentPermsMap)
-		if err != nil {
-			return err
-		}
-		for role, privs := range columnPerms {
-			for priv, columns := range privs {
-				if err := addStatement(deleteGrantStatement, Grant{
-					RoleName:     role,
-					Privilege:    priv,
-					ResourceType: parsedIdentifier.ResourceType,
-					Resource:     parsedIdentifier.Original,
-					Columns:      columns,
-				}); err != nil {
-					return err
-				}
+	columnPerms := columnLevelOnly(tableLevel, columns)
+	for _, role := range slices.Sorted(maps.Keys(columnPerms)) {
+		for _, priv := range slices.Sorted(maps.Keys(columnPerms[role])) {
+			if err := add(deleteGrantStatement, role, priv, slices.Sorted(slices.Values(columnPerms[role][priv]))); err != nil {
+				return nil, err
 			}
 		}
 	}
 
-	// Revoke grants not present in desired
-	for role, privs := range currentPermsMap {
-		for _, priv := range privs {
-			if !desired[role][strings.ToUpper(priv)] {
-				if err := addStatement(deleteGrantStatement, Grant{
-					RoleName:     role,
-					Privilege:    priv,
-					ResourceType: parsedIdentifier.ResourceType,
-					Resource:     parsedIdentifier.Original,
-				}); err != nil {
-					return err
-				}
-			}
-		}
-	}
-
-	// Build current permissions lookup
 	current := make(map[string]map[string]bool)
-	for role, privs := range currentPermsMap {
+	for _, role := range slices.Sorted(maps.Keys(tableLevel)) {
 		current[role] = make(map[string]bool)
-		for _, p := range privs {
-			current[role][strings.ToUpper(p)] = true
-		}
-	}
-
-	// Grant privileges that are missing
-	for role, privs := range desired {
-		for priv := range privs {
-			if !current[role][priv] {
-				if err := addStatement(createGrantStatement, Grant{
-					RoleName:     role,
-					Privilege:    priv,
-					ResourceType: parsedIdentifier.ResourceType,
-					Resource:     parsedIdentifier.Original,
-				}); err != nil {
-					return err
+		for _, priv := range slices.Sorted(slices.Values(tableLevel[role])) {
+			current[role][strings.ToUpper(priv)] = true
+			if !desired[role][strings.ToUpper(priv)] {
+				if err := add(deleteGrantStatement, role, priv, nil); err != nil {
+					return nil, err
 				}
 			}
 		}
 	}
 
-	if len(statements) == 0 {
-		return nil
+	for _, role := range slices.Sorted(maps.Keys(desired)) {
+		for _, priv := range slices.Sorted(maps.Keys(desired[role])) {
+			if !current[role][priv] {
+				if err := add(createGrantStatement, role, priv, nil); err != nil {
+					return nil, err
+				}
+			}
+		}
 	}
-	return c.updateDatabaseDdl(ctx, statements...)
+
+	return statements, nil
 }
 
 // RevokeAllGrantsOnIdentifier revokes every table/view- and column-level grant
@@ -333,8 +336,19 @@ func (c *Client) GetColumnLevelOnlyPermissionsPerId(ctx context.Context, identif
 }
 
 // getColumnLevelOnlyPermissions returns every column-level-only grant on id, as
-// role -> privilege -> columns, read from INFORMATION_SCHEMA.COLUMN_PRIVILEGES.
+// role -> privilege -> columns: COLUMN_PRIVILEGES filtered by columnLevelOnly.
 // tableLevel is id's table-level grants (GetAllRolePermissionsPerId's result).
+func (c *Client) getColumnLevelOnlyPermissions(ctx context.Context, id ParsedIdentifier, tableLevel map[string][]string) (map[string]map[string][]string, error) {
+	columns, err := c.queryColumnPrivileges(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	return columnLevelOnly(tableLevel, columns), nil
+}
+
+// columnLevelOnly returns the grants in columns (role -> privilege -> columns,
+// from COLUMN_PRIVILEGES) whose role doesn't also hold the privilege in
+// tableLevel (role -> privileges, from TABLE_PRIVILEGES).
 //
 // COLUMN_PRIVILEGES can't be taken at face value: confirmed against real Spanner,
 // a table-level grant is also listed there once per column, indistinguishable
@@ -342,7 +356,25 @@ func (c *Client) GetColumnLevelOnlyPermissionsPerId(ctx context.Context, identif
 // has a table-level grant is skipped: REVOKE of a column from a table-level
 // holder is a silent no-op, and revoking the table-level grant also clears
 // every column-level grant of the same privilege.
-func (c *Client) getColumnLevelOnlyPermissions(ctx context.Context, id ParsedIdentifier, tableLevel map[string][]string) (map[string]map[string][]string, error) {
+func columnLevelOnly(tableLevel map[string][]string, columns map[string]map[string][]string) map[string]map[string][]string {
+	result := make(map[string]map[string][]string)
+	for role, privileges := range columns {
+		for privilege, cols := range privileges {
+			if slices.Contains(tableLevel[role], privilege) {
+				continue
+			}
+			if result[role] == nil {
+				result[role] = make(map[string][]string)
+			}
+			result[role][privilege] = cols
+		}
+	}
+	return result
+}
+
+// queryColumnPrivileges returns every row of INFORMATION_SCHEMA.COLUMN_PRIVILEGES
+// for id, as role -> privilege -> columns.
+func (c *Client) queryColumnPrivileges(ctx context.Context, id ParsedIdentifier) (map[string]map[string][]string, error) {
 	stmt := spanner.Statement{
 		SQL: `SELECT GRANTEE, PRIVILEGE_TYPE, COLUMN_NAME FROM INFORMATION_SCHEMA.COLUMN_PRIVILEGES
 				WHERE TABLE_SCHEMA = @table_schema AND TABLE_NAME = @table_name`,
@@ -366,9 +398,6 @@ func (c *Client) getColumnLevelOnlyPermissions(ctx context.Context, id ParsedIde
 		var grantee, privilege, column string
 		if err := row.Columns(&grantee, &privilege, &column); err != nil {
 			return nil, fmt.Errorf("failed to scan column privilege row: %w", err)
-		}
-		if slices.Contains(tableLevel[grantee], privilege) {
-			continue
 		}
 		if permissions[grantee] == nil {
 			permissions[grantee] = make(map[string][]string)

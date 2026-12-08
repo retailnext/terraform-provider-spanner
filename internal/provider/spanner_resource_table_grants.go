@@ -192,17 +192,16 @@ func (r *tableGrantsResource) Create(ctx context.Context, req resource.CreateReq
 	mayBePartiallyApplied, diags := r.applyPlanData(ctx, &plan)
 	resp.Diagnostics.Append(diags...)
 	if resp.Diagnostics.HasError() {
+		// No state is saved, even if some grants were applied: the next apply
+		// creates the resource again, and the reconciliation diffs against the
+		// live grants, so it converges without revoking grants that should
+		// stay.
 		if mayBePartiallyApplied {
-			// Some grants may exist now. Saving state with the error makes
-			// Terraform record the resource as tainted, so the next apply
-			// replaces it, and removing it from the configuration revokes
-			// them, instead of leaving them untracked.
 			resp.Diagnostics.AddWarning(
 				"Table Grants May Be Partially Applied",
-				"Some grant changes may have been applied before the error. The resource was saved as tainted "+
-					"and will be replaced on the next apply.",
+				"Some grant changes may have been applied before the error. The next apply reconciles "+
+					"the table's grants from the live grants.",
 			)
-			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 		}
 		return
 	}

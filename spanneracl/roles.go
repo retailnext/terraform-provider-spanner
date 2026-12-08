@@ -98,7 +98,7 @@ func (c *Client) DeleteRole(ctx context.Context, role Role) error {
 //
 // Each request carries a unique operation_id, so its long-running operation
 // can be looked up by name (<database>/operations/<operation_id>) when the
-// submit call fails without a definite answer
+// submit call fails without a definite answer.
 func (c *Client) updateDatabaseDdl(ctx context.Context, statements ...string) error {
 	operationID, err := newOperationID()
 	if err != nil {

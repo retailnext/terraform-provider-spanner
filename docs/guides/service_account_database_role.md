@@ -147,5 +147,5 @@ and Terraform doesn't order them, so the outcome can differ from run to run. Aft
 undoing each other, so every plan shows changes again.
 
 It's fine to use both resource types in one configuration as long as each table is managed by only
-one of them - for example `spanner_table_grants` on one table, and column-level or view grants with
-`spanner_grant` on others.
+one of them - for example `spanner_table_grants` on one table, and `spanner_grant` on others, such
+as view grants.

@@ -4,53 +4,37 @@ package provider
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/retailnext/terraform-provider-spanner/spanneracl"
 )
 
-// uniqueGrantRolesValidator rejects a grant set that contains duplicate role
-// values, so a role's privileges are always defined in exactly one grant block.
-// spanneracl.ApplyAuthoritativeBinding rejects duplicate roles too; checking
-// here reports it at plan time instead of during apply.
-type uniqueGrantRolesValidator struct{}
+// roleNameValidator rejects a string that isn't a valid database role name
+// (spanneracl.ValidateRoleName), so a bad role reports at plan time instead of
+// during apply. Used on the keys of the grants map. Unknown or null values are
+// skipped.
+type roleNameValidator struct{}
 
 // Description returns a plain-text description of the validator.
-func (uniqueGrantRolesValidator) Description(_ context.Context) string {
-	return "Grant roles must be unique across all grant blocks."
+func (roleNameValidator) Description(_ context.Context) string {
+	return "Must be a database role name: letters, digits and underscores only."
 }
 
 // MarkdownDescription returns a Markdown description of the validator.
-func (uniqueGrantRolesValidator) MarkdownDescription(_ context.Context) string {
-	return "Grant roles must be unique across all grant blocks."
+func (v roleNameValidator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
 }
 
-// ValidateSet reports an error on the first role that appears in more than one
-// grant block. Unknown or null values are skipped: they can't be compared yet.
-func (v uniqueGrantRolesValidator) ValidateSet(ctx context.Context, req validator.SetRequest, resp *validator.SetResponse) {
+// ValidateString reports an error if the value isn't a valid role name.
+func (roleNameValidator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
 	if req.ConfigValue.IsUnknown() || req.ConfigValue.IsNull() {
 		return
 	}
-	var grants []grantModel
-	resp.Diagnostics.Append(req.ConfigValue.ElementsAs(ctx, &grants, true)...)
-	if resp.Diagnostics.HasError() {
-		return
-	}
-	seen := make(map[string]bool, len(grants))
-	for _, g := range grants {
-		if g.Role.IsUnknown() || g.Role.IsNull() {
-			continue
-		}
-		role := g.Role.ValueString()
-		if seen[role] {
-			resp.Diagnostics.AddAttributeError(req.Path, "Duplicate Grant Role",
-				fmt.Sprintf("Role %q appears in more than one grant block.", role))
-			return
-		}
-		seen[role] = true
+	if err := spanneracl.ValidateRoleName(req.ConfigValue.ValueString()); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid Role Name", err.Error())
 	}
 }
 

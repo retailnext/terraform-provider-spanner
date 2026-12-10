@@ -2,17 +2,25 @@
 page_title: "Resource spanner_table_grants - spanner"
 subcategory: ""
 description: |-
-  Authoritatively manages every privilege grant on one Spanner table, for fine-grained access control. The grant blocks are the complete set of table-level grants on the table: on every apply, any listed grant that's missing is granted, and any grant not listed is revoked - including grants made outside Terraform, grants managed by spanner_grant resources on the same table, and all column-level grants on the table. Destroying this resource revokes every grant on the table, from every role.
+  Authoritatively manages every privilege grant on one Spanner table, for fine-grained access control. The grants map is the complete set of table-level grants on the table: on every apply, any listed grant that's missing is granted, and any grant not listed is revoked - including grants made outside Terraform, grants managed by spanner_grant resources on the same table, and all column-level grants on the table. Destroying this resource revokes every grant on the table, from every role.
 ---
 
 # Resource spanner_table_grants
 
 Authoritatively manages every privilege grant on one Spanner table, as part of
 [fine-grained access control (FGAC)](https://cloud.google.com/spanner/docs/fgac-about). The
-`grant` blocks are the complete set of table-level privileges on the table: on every apply, any
-grant not listed is revoked and any listed grant that's missing is granted. Valid privileges are
-`SELECT`, `INSERT`, `UPDATE` and `DELETE` (uppercase); each role may appear in only one `grant`
-block.
+`grants` map, from role name to privileges, is the complete set of table-level privileges on the
+table: on every apply, any grant not listed is revoked and any listed grant that's missing is
+granted. Valid privileges are `SELECT`, `INSERT`, `UPDATE` and `DELETE` (uppercase).
+
+`grants = {}` declares that the table has no grants, and keeps it that way: any grant made on the
+table later shows up in the next plan and is revoked by the next apply. Destroying the resource
+also revokes every grant, but only once - afterwards nothing removes new grants.
+
+To key the map by a `spanner_role` resource, wrap the key in parentheses:
+`(spanner_role.reader.name) = ["SELECT"]`. A literal key such as `reader = ["SELECT"]` works too,
+but doesn't tell Terraform to create the role first, so the grant can fail if the role is created
+in the same apply.
 
 ~> **Warning:** This resource owns *every* grant on the table. Grants created outside Terraform,
 grants managed by `spanner_grant` resources on the same table, and all column-level grants on the
@@ -32,18 +40,14 @@ resolves these names case-insensitively, but this resource looks the table and i
 # Authoritatively manage every grant on the "orders" table: app_reader gets
 # SELECT, app_writer gets SELECT/INSERT/UPDATE, and any other grant on the
 # table - including column-level grants and grants made outside Terraform -
-# is revoked.
+# is revoked. The keys are in parentheses so they reference the spanner_role
+# resources, which also makes Terraform create the roles first.
 resource "spanner_table_grants" "orders" {
   table = "orders"
 
-  grant {
-    role       = spanner_role.app_reader.name
-    privileges = ["SELECT"]
-  }
-
-  grant {
-    role       = spanner_role.app_writer.name
-    privileges = ["SELECT", "INSERT", "UPDATE"]
+  grants = {
+    (spanner_role.app_reader.name) = ["SELECT"]
+    (spanner_role.app_writer.name) = ["SELECT", "INSERT", "UPDATE"]
   }
 }
 
@@ -52,10 +56,22 @@ resource "spanner_table_grants" "sales_invoices" {
   schema = "sales"
   table  = "invoices"
 
-  grant {
-    role       = spanner_role.app_reader.name
-    privileges = ["SELECT"]
+  grants = {
+    (spanner_role.app_reader.name) = ["SELECT"]
   }
+}
+
+# Grants for many tables from one variable, e.g.
+# { orders = { app_reader = ["SELECT"] }, invoices = { ... } }.
+variable "grants_by_table" {
+  type = map(map(set(string)))
+}
+
+resource "spanner_table_grants" "this" {
+  for_each = var.grants_by_table
+
+  table  = each.key
+  grants = each.value
 }
 ```
 
@@ -64,11 +80,11 @@ resource "spanner_table_grants" "sales_invoices" {
 
 ### Required
 
+- `grants` (Map of Set of String) The complete set of table-level grants on the table: a map from database role name to the privileges that role holds, any of `SELECT`, `INSERT`, `UPDATE` and `DELETE`, in uppercase. Each role needs at least one privilege; a role not in the map ends up with no privileges on the table, and privileges a listed role holds but that aren't listed are revoked. An empty map (`grants = {}`) keeps the table free of grants: every apply revokes any grant made on it. Each role must already exist. To reference a `spanner_role` resource, wrap the key in parentheses, e.g. `{ (spanner_role.reader.name) = ["SELECT"] }`: that also makes Terraform create the role before granting to it, which a literal key doesn't.
 - `table` (String) The name of the table whose grants this resource manages, without any schema prefix (use `schema` for a table in a named schema). Letters, digits and underscores only. The table must already exist, and the name must use the same case the table was created with: Spanner resolves names case-insensitively, but this resource looks the table and its grants up by exact name. Changing this forces a new resource: grants on the old table are all revoked and the new table's grants are set.
 
 ### Optional
 
-- `grant` (Block Set) One role and the complete set of table-level privileges it holds on the table. At least one `grant` block is required, and each role may appear in only one block. A role not listed in any block ends up with no privileges on the table. (see [below for nested schema](#nestedblock--grant))
 - `schema` (String) The named schema containing `table`. Omit it for a table in the default schema. Letters, digits and underscores only, in the same case the schema was created with. Changing this forces a new resource.
 
 ### Read-Only
@@ -76,19 +92,11 @@ resource "spanner_table_grants" "sales_invoices" {
 - `column_level_grants` (Set of String) Column-level grants currently on the table, each as `role:PRIVILEGE(column1,column2)`. This resource manages table-level privileges only and revokes every column-level grant on the table, so this is always planned as empty: a column-level grant made outside Terraform appears here on refresh, shows up in the plan as a change, and is revoked by the next apply.
 - `id` (String) The table identifier: `table` for a table in the default schema, or `schema.table` for a table in a named schema. Also the import ID.
 
-<a id="nestedblock--grant"></a>
-### Nested Schema for `grant`
-
-Required:
-
-- `privileges` (Set of String) The table-level privileges this role holds on the table: any of `SELECT`, `INSERT`, `UPDATE` and `DELETE`, in uppercase. Privileges the role currently holds on the table but that aren't listed here are revoked.
-- `role` (String) The database role that receives `privileges`, e.g. `spanner_role.example.name`. The role must already exist.
-
 ## Import
 
 ```shell
 # Import the grants on a table by its identifier: "table", or "schema.table"
-# for a table in a named schema. The table must already have at least one grant.
+# for a table in a named schema. A table with no grants imports as grants = {}.
 terraform import spanner_table_grants.orders orders
 terraform import spanner_table_grants.sales_invoices sales.invoices
 ```

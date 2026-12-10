@@ -9,10 +9,18 @@ description: |-
 
 Authoritatively manages every privilege grant on one Spanner table, as part of
 [fine-grained access control (FGAC)](https://cloud.google.com/spanner/docs/fgac-about). The
-`grant` blocks are the complete set of table-level privileges on the table: on every apply, any
-grant not listed is revoked and any listed grant that's missing is granted. Valid privileges are
-`SELECT`, `INSERT`, `UPDATE` and `DELETE` (uppercase); each role may appear in only one `grant`
-block.
+`grants` map, from role name to privileges, is the complete set of table-level privileges on the
+table: on every apply, any grant not listed is revoked and any listed grant that's missing is
+granted. Valid privileges are `SELECT`, `INSERT`, `UPDATE` and `DELETE` (uppercase).
+
+`grants = {}` declares that the table has no grants, and keeps it that way: any grant made on the
+table later shows up in the next plan and is revoked by the next apply. Destroying the resource
+also revokes every grant, but only once - afterwards nothing removes new grants.
+
+To key the map by a `spanner_role` resource, wrap the key in parentheses:
+`(spanner_role.reader.name) = ["SELECT"]`. A literal key such as `reader = ["SELECT"]` works too,
+but doesn't tell Terraform to create the role first, so the grant can fail if the role is created
+in the same apply.
 
 ~> **Warning:** This resource owns *every* grant on the table. Grants created outside Terraform,
 grants managed by `spanner_grant` resources on the same table, and all column-level grants on the

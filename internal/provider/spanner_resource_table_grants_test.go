@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	fwresource "github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -29,21 +30,12 @@ func tableGrantsSchemaResponse(t *testing.T) fwresource.SchemaResponse {
 	return resp
 }
 
-// testGrant builds a grant block for role holding privileges.
-func testGrant(role string, privileges ...string) grantModel {
-	elems := make([]attr.Value, len(privileges))
-	for i, p := range privileges {
-		elems[i] = types.StringValue(p)
-	}
-	return grantModel{Role: types.StringValue(role), Privileges: types.SetValueMust(types.StringType, elems)}
-}
-
-// grantSet builds the grant block set holding grants.
-func grantSet(t *testing.T, grants ...grantModel) types.Set {
+// grantMap builds the grants map attribute holding grants.
+func grantMap(t *testing.T, grants map[string][]string) types.Map {
 	t.Helper()
-	set, diags := types.SetValueFrom(context.Background(), grantObjectType, grants)
+	m, diags := types.MapValueFrom(context.Background(), grantsElementType, grants)
 	require.False(t, diags.HasError(), diags)
-	return set
+	return m
 }
 
 // tableGrantsPlan encodes model as a plan for spanner_table_grants' schema.
@@ -52,7 +44,7 @@ func tableGrantsPlan(t *testing.T, model tableGrantsResourceModel) tfsdk.Plan {
 	ctx := context.Background()
 	s := tableGrantsSchemaResponse(t).Schema
 	if model.Grants.ElementType(ctx) == nil {
-		model.Grants = types.SetNull(grantObjectType)
+		model.Grants = types.MapNull(grantsElementType)
 	}
 	if model.ColumnLevelGrants.ElementType(ctx) == nil {
 		model.ColumnLevelGrants = types.SetNull(types.StringType)
@@ -63,14 +55,14 @@ func tableGrantsPlan(t *testing.T, model tableGrantsResourceModel) tfsdk.Plan {
 	return plan
 }
 
-// The model's struct tags must match the schema's attribute and block names,
+// The model's struct tags must match the schema's attribute names,
 // or every plan/state read fails at runtime.
 func TestTableGrantsModelRoundTripsThroughSchema(t *testing.T) {
 	want := tableGrantsResourceModel{
 		ID:     types.StringValue("my_schema.orders"),
 		Table:  types.StringValue("orders"),
 		Schema: types.StringValue("my_schema"),
-		Grants: grantSet(t, testGrant("reader", "SELECT"), testGrant("writer", "INSERT", "UPDATE")),
+		Grants: grantMap(t, map[string][]string{"reader": {"SELECT"}, "writer": {"INSERT", "UPDATE"}}),
 		ColumnLevelGrants: types.SetValueMust(types.StringType, []attr.Value{
 			types.StringValue("other:UPDATE(name)"),
 		}),
@@ -91,7 +83,7 @@ func TestTableGrantsExtractPlanData(t *testing.T) {
 	plan := tableGrantsResourceModel{
 		Table:  types.StringValue("orders"),
 		Schema: types.StringValue("my_schema"),
-		Grants: grantSet(t, testGrant("reader", "SELECT"), testGrant("writer", "INSERT", "UPDATE")),
+		Grants: grantMap(t, map[string][]string{"reader": {"SELECT"}, "writer": {"INSERT", "UPDATE"}}),
 	}
 
 	id, bindings, diags := (&tableGrantsResource{}).extractPlanData(context.Background(), &plan)
@@ -111,7 +103,7 @@ func TestTableGrantsExtractPlanDataDefaultSchema(t *testing.T) {
 	plan := tableGrantsResourceModel{
 		Table:  types.StringValue("orders"),
 		Schema: types.StringNull(),
-		Grants: grantSet(t, testGrant("reader", "SELECT")),
+		Grants: grantMap(t, map[string][]string{"reader": {"SELECT"}}),
 	}
 
 	id, _, diags := (&tableGrantsResource{}).extractPlanData(context.Background(), &plan)
@@ -168,7 +160,7 @@ func TestGrantPermissionMapToGrants(t *testing.T) {
 		"reader": {"SELECT"},
 	})
 	require.False(t, diags.HasError(), diags)
-	want := grantSet(t, testGrant("reader", "SELECT"), testGrant("writer", "INSERT", "UPDATE"))
+	want := grantMap(t, map[string][]string{"reader": {"SELECT"}, "writer": {"INSERT", "UPDATE"}})
 	assert.True(t, want.Equal(grants), "want %v, got %v", want, grants)
 
 	grants, diags = grantPermissionMapToGrants(context.Background(), map[string][]string{})
@@ -223,26 +215,43 @@ func TestEmptySetPlanModifier(t *testing.T) {
 	assert.True(t, resp.PlanValue.IsNull())
 }
 
-// grantObjectType is written out by hand, so it must be kept in step with the
-// grant block in the schema.
-func TestGrantObjectTypeMatchesSchema(t *testing.T) {
-	grantSetType, ok := tableGrantsSchemaResponse(t).Schema.Blocks["grant"].Type().(types.SetType)
-	require.True(t, ok, "grant block should be a set")
-	assert.True(t, grantObjectType.Equal(grantSetType.ElemType), "schema element type: %v", grantSetType.ElemType)
+// grantsElementType is written out by hand, so it must be kept in step with
+// the grants attribute in the schema.
+func TestGrantsElementTypeMatchesSchema(t *testing.T) {
+	grantsType, ok := tableGrantsSchemaResponse(t).Schema.Attributes["grants"].GetType().(types.MapType)
+	require.True(t, ok, "grants should be a map")
+	assert.True(t, grantsElementType.Equal(grantsType.ElemType), "schema element type: %v", grantsType.ElemType)
 }
 
-func TestUniqueGrantRolesValidator(t *testing.T) {
+// An empty grants map is valid: it declares that the table has no grants.
+// Terraform runs the schema's validators itself, so they're run here directly.
+func TestGrantsValidatorsAcceptEmptyMap(t *testing.T) {
 	ctx := context.Background()
-	validate := func(value types.Set) bool {
-		var resp validator.SetResponse
-		uniqueGrantRolesValidator{}.ValidateSet(ctx, validator.SetRequest{Path: path.Root("grant"), ConfigValue: value}, &resp)
+	grants, ok := tableGrantsSchemaResponse(t).Schema.Attributes["grants"].(schema.MapAttribute)
+	require.True(t, ok, "grants should be a MapAttribute")
+	for _, v := range grants.Validators {
+		var resp validator.MapResponse
+		v.ValidateMap(ctx, validator.MapRequest{
+			Path:        path.Root("grants"),
+			ConfigValue: grantMap(t, map[string][]string{}),
+		}, &resp)
+		assert.False(t, resp.Diagnostics.HasError(), "%s: %v", v.Description(ctx), resp.Diagnostics)
+	}
+}
+
+func TestRoleNameValidator(t *testing.T) {
+	ctx := context.Background()
+	validate := func(value types.String) bool {
+		var resp validator.StringResponse
+		roleNameValidator{}.ValidateString(ctx, validator.StringRequest{Path: path.Root("grants"), ConfigValue: value}, &resp)
 		return resp.Diagnostics.HasError()
 	}
 
-	assert.False(t, validate(grantSet(t, testGrant("reader", "SELECT"), testGrant("writer", "INSERT"))))
-	assert.True(t, validate(grantSet(t, testGrant("reader", "SELECT"), testGrant("reader", "INSERT"))))
-	assert.False(t, validate(types.SetUnknown(grantObjectType)))
-	assert.False(t, validate(types.SetNull(grantObjectType)))
+	assert.False(t, validate(types.StringValue("reader_1")))
+	assert.True(t, validate(types.StringValue("bad-role")))
+	assert.True(t, validate(types.StringValue("")))
+	assert.False(t, validate(types.StringUnknown()))
+	assert.False(t, validate(types.StringNull()))
 }
 
 func TestTableGrantsValidateConfig(t *testing.T) {
@@ -253,7 +262,7 @@ func TestTableGrantsValidateConfig(t *testing.T) {
 			fwresource.ValidateConfigRequest{Config: tfsdk.Config(plan)}, resp)
 		return resp
 	}
-	grants := grantSet(t, testGrant("reader", "SELECT"))
+	grants := grantMap(t, map[string][]string{"reader": {"SELECT"}})
 
 	resp := validate(tableGrantsResourceModel{
 		ID: types.StringUnknown(), Table: types.StringValue("orders"), Schema: types.StringNull(), Grants: grants,
@@ -271,9 +280,9 @@ func TestTableGrantsValidateConfig(t *testing.T) {
 	})
 	assert.False(t, resp.Diagnostics.HasError(), resp.Diagnostics)
 
-	// A dynamic grant block with an unknown for_each makes the whole grant set
-	// unknown; the table name is still checked.
-	unknownGrants := types.SetUnknown(grantObjectType)
+	// Grants from another resource's output can be unknown at validation; the
+	// table name is still checked.
+	unknownGrants := types.MapUnknown(grantsElementType)
 	resp = validate(tableGrantsResourceModel{
 		ID: types.StringUnknown(), Table: types.StringValue("orders"), Schema: types.StringNull(), Grants: unknownGrants,
 	})
@@ -296,26 +305,30 @@ provider "spanner" {
 
 // Plan-time validation errors surface through Terraform itself. These steps
 // only assert errors, so they don't need working credentials.
-func TestAccTableGrantsResourceValidateConfigDuplicateRole(t *testing.T) {
-	resource.UnitTest(t, resource.TestCase{
-		ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
-		Steps: []resource.TestStep{{
-			Config: tableGrantsTestProviderConfig + `
+func TestAccTableGrantsResourceValidateConfigInvalidGrants(t *testing.T) {
+	for _, tc := range []struct {
+		name, grants, wantErr string
+	}{
+		{name: "invalid role name", grants: `{ "bad-role" = ["SELECT"] }`, wantErr: `Invalid Role Name`},
+		{name: "role without privileges", grants: `{ reader = [] }`, wantErr: `set must contain at least 1 elements`},
+		{name: "null privileges", grants: `{ reader = null }`, wantErr: `Null Map Value`},
+		{name: "lowercase privilege", grants: `{ reader = ["select"] }`, wantErr: `value must be one of`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resource.UnitTest(t, resource.TestCase{
+				ProtoV6ProviderFactories: testAccProtoV6ProviderFactories,
+				Steps: []resource.TestStep{{
+					Config: tableGrantsTestProviderConfig + `
 resource "spanner_table_grants" "test" {
-  table = "orders"
-  grant {
-    role       = "reader"
-    privileges = ["SELECT"]
-  }
-  grant {
-    role       = "reader"
-    privileges = ["INSERT"]
-  }
+  table  = "orders"
+  grants = ` + tc.grants + `
 }
 `,
-			ExpectError: regexp.MustCompile(`Duplicate Grant Role`),
-		}},
-	})
+					ExpectError: regexp.MustCompile(tc.wantErr),
+				}},
+			})
+		})
+	}
 }
 
 func TestAccTableGrantsResourceValidateConfigInvalidTable(t *testing.T) {
@@ -324,11 +337,8 @@ func TestAccTableGrantsResourceValidateConfigInvalidTable(t *testing.T) {
 		Steps: []resource.TestStep{{
 			Config: tableGrantsTestProviderConfig + `
 resource "spanner_table_grants" "test" {
-  table = "my_schema.orders"
-  grant {
-    role       = "reader"
-    privileges = ["SELECT"]
-  }
+  table  = "my_schema.orders"
+  grants = { reader = ["SELECT"] }
 }
 `,
 			ExpectError: regexp.MustCompile(`Invalid Table Identifier`),

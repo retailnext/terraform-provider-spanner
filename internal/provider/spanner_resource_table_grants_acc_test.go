@@ -153,7 +153,8 @@ func (a *realSpannerAccTest) checkPermissions(table string, want map[string][]st
 
 // TestAccTableGrantsResource runs spanner_table_grants through its lifecycle
 // against a real database: create, update, re-apply over out-of-band grants
-// (table- and column-level), import, and destroy.
+// (table- and column-level), import, an empty grants map that keeps revoking
+// new grants, import of a table with no grants, and destroy.
 func TestAccTableGrantsResource(t *testing.T) {
 	a := newRealSpannerAccTest(t)
 	reader := "acltest_reader_" + a.suffix
@@ -171,26 +172,24 @@ resource "spanner_role" "writer" {
 }
 
 resource "spanner_table_grants" "test" {
-  table = %q
+  table  = %q
 %s
 }
 `, reader, writer, table, grants)
 	}
 	const readerWriterGrants = `
-  grant {
-    role       = spanner_role.reader.name
-    privileges = ["SELECT"]
-  }
-  grant {
-    role       = spanner_role.writer.name
-    privileges = ["SELECT", "INSERT", "UPDATE"]
+  grants = {
+    (spanner_role.reader.name) = ["SELECT"]
+    (spanner_role.writer.name) = ["SELECT", "INSERT", "UPDATE"]
   }
 `
 	const readerOnlyGrants = `
-  grant {
-    role       = spanner_role.reader.name
-    privileges = ["SELECT", "DELETE"]
+  grants = {
+    (spanner_role.reader.name) = ["SELECT", "DELETE"]
   }
+`
+	const noGrants = `
+  grants = {}
 `
 
 	resource.Test(t, resource.TestCase{
@@ -212,7 +211,7 @@ resource "spanner_table_grants" "test" {
 				Config: config(readerWriterGrants),
 				Check: resource.ComposeAggregateTestCheckFunc(
 					resource.TestCheckResourceAttr("spanner_table_grants.test", "id", table),
-					resource.TestCheckResourceAttr("spanner_table_grants.test", "grant.#", "2"),
+					resource.TestCheckResourceAttr("spanner_table_grants.test", "grants.%", "2"),
 					resource.TestCheckResourceAttr("spanner_table_grants.test", "column_level_grants.#", "0"),
 					a.checkPermissions(table, map[string][]string{
 						reader: {"SELECT"},
@@ -225,7 +224,7 @@ resource "spanner_table_grants" "test" {
 				// reader gains DELETE.
 				Config: config(readerOnlyGrants),
 				Check: resource.ComposeAggregateTestCheckFunc(
-					resource.TestCheckResourceAttr("spanner_table_grants.test", "grant.#", "1"),
+					resource.TestCheckResourceAttr("spanner_table_grants.test", "grants.%", "1"),
 					a.checkPermissions(table, map[string][]string{
 						reader: {"SELECT", "DELETE"},
 					}),
@@ -300,6 +299,38 @@ resource "spanner_table_grants" "test" {
 				),
 			},
 			{
+				ResourceName:      "spanner_table_grants.test",
+				ImportState:       true,
+				ImportStateId:     table,
+				ImportStateVerify: true,
+			},
+			{
+				// An empty map revokes every grant on the table.
+				Config: config(noGrants),
+				Check: resource.ComposeAggregateTestCheckFunc(
+					resource.TestCheckResourceAttr("spanner_table_grants.test", "grants.%", "0"),
+					a.checkPermissions(table, map[string][]string{}),
+				),
+			},
+			{
+				// A grant made outside Terraform on a table declared with no
+				// grants shows up as drift...
+				PreConfig: func() {
+					require.NoError(t, a.client.CreateGrant(context.Background(), spanneracl.Grant{
+						RoleName: reader, Privilege: "SELECT", ResourceType: "TABLE", Resource: table,
+					}))
+				},
+				Config:             config(noGrants),
+				PlanOnly:           true,
+				ExpectNonEmptyPlan: true,
+			},
+			{
+				// ...and the next apply revokes it.
+				Config: config(noGrants),
+				Check:  a.checkPermissions(table, map[string][]string{}),
+			},
+			{
+				// A table with no grants can be imported.
 				ResourceName:      "spanner_table_grants.test",
 				ImportState:       true,
 				ImportStateId:     table,

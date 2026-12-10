@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/hashicorp/terraform-plugin-framework-validators/mapvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
 	"github.com/hashicorp/terraform-plugin-framework/attr"
@@ -54,10 +55,9 @@ type tableGrantsResourceModel struct {
 	// Schema is the named schema containing Table; null for the default schema.
 	Schema types.String `tfsdk:"schema"`
 	// Grants is the complete set of role -> privileges bindings on the table,
-	// one grantModel per grant block. A types.Set rather than []grantModel so
-	// the whole collection can be unknown, e.g. during validation of a dynamic
-	// grant block whose for_each isn't known yet.
-	Grants types.Set `tfsdk:"grant"`
+	// keyed by role. A types.Map rather than a Go map so the value can be
+	// unknown, e.g. when it comes from another resource's output.
+	Grants types.Map `tfsdk:"grants"`
 	// ColumnLevelGrants lists the column-level grants found on the table, each
 	// formatted as "role:PRIVILEGE(col1,col2)". Always planned as empty, since
 	// apply revokes them all; Read fills it, so one made outside Terraform shows
@@ -71,13 +71,12 @@ func (r *tableGrantsResource) Metadata(_ context.Context, req resource.MetadataR
 }
 
 // Schema defines spanner_table_grants: the target table (and optional schema),
-// both forcing replacement on change, plus one or more grant blocks, each
-// binding one role to its complete set of table-level privileges. Each role
-// may appear in at most one grant block.
+// both forcing replacement on change, plus the grants map from each role to
+// its complete set of table-level privileges.
 func (r *tableGrantsResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
 		MarkdownDescription: "Authoritatively manages every privilege grant on one Spanner table, for " +
-			"fine-grained access control. The `grant` blocks are the complete set of table-level grants on the " +
+			"fine-grained access control. The `grants` map is the complete set of table-level grants on the " +
 			"table: on every apply, any listed grant that's missing is granted, and any grant not listed is " +
 			"revoked - including grants made outside Terraform, grants managed by `spanner_grant` resources on " +
 			"the same table, and all column-level grants on the table. Destroying this resource revokes every " +
@@ -112,6 +111,28 @@ func (r *tableGrantsResource) Schema(_ context.Context, _ resource.SchemaRequest
 					stringplanmodifier.RequiresReplace(),
 				},
 			},
+			"grants": schema.MapAttribute{
+				MarkdownDescription: "The complete set of table-level grants on the table: a map from database " +
+					"role name to the privileges that role holds, any of `SELECT`, `INSERT`, `UPDATE` and " +
+					"`DELETE`, in uppercase. Each role needs at least one privilege; a role not in the map ends " +
+					"up with no privileges on the table, and privileges a listed role holds but that aren't " +
+					"listed are revoked. An empty map (`grants = {}`) keeps the table free of grants: every " +
+					"apply revokes any grant made on it. Each role must already exist. To reference a `spanner_role` resource, " +
+					"wrap the key in parentheses, e.g. `{ (spanner_role.reader.name) = [\"SELECT\"] }`: that " +
+					"also makes Terraform create the role before granting to it, which a literal key doesn't.",
+				ElementType: grantsElementType,
+				Required:    true,
+				Validators: []validator.Map{
+					mapvalidator.KeysAre(roleNameValidator{}),
+					mapvalidator.NoNullValues(),
+					mapvalidator.ValueSetsAre(
+						setvalidator.SizeAtLeast(1),
+						setvalidator.ValueStringsAre(
+							stringvalidator.OneOf("SELECT", "INSERT", "UPDATE", "DELETE"),
+						),
+					),
+				},
+			},
 			"column_level_grants": schema.SetAttribute{
 				MarkdownDescription: "Column-level grants currently on the table, each as " +
 					"`role:PRIVILEGE(column1,column2)`. This resource manages table-level privileges only and " +
@@ -122,39 +143,6 @@ func (r *tableGrantsResource) Schema(_ context.Context, _ resource.SchemaRequest
 				Computed:    true,
 				PlanModifiers: []planmodifier.Set{
 					emptySetPlanModifier{},
-				},
-			},
-		},
-		Blocks: map[string]schema.Block{
-			"grant": schema.SetNestedBlock{
-				MarkdownDescription: "One role and the complete set of table-level privileges it holds on the " +
-					"table. At least one `grant` block is required, and each role may appear in only one block. A " +
-					"role not listed in any block ends up with no privileges on the table.",
-				NestedObject: schema.NestedBlockObject{
-					Attributes: map[string]schema.Attribute{
-						"role": schema.StringAttribute{
-							MarkdownDescription: "The database role that receives `privileges`, e.g. " +
-								"`spanner_role.example.name`. The role must already exist.",
-							Required: true,
-						},
-						"privileges": schema.SetAttribute{
-							MarkdownDescription: "The table-level privileges this role holds on the table: any of " +
-								"`SELECT`, `INSERT`, `UPDATE` and `DELETE`, in uppercase. Privileges the role currently " +
-								"holds on the table but that aren't listed here are revoked.",
-							ElementType: types.StringType,
-							Required:    true,
-							Validators: []validator.Set{
-								setvalidator.SizeAtLeast(1),
-								setvalidator.ValueStringsAre(
-									stringvalidator.OneOf("SELECT", "INSERT", "UPDATE", "DELETE"),
-								),
-							},
-						},
-					},
-				},
-				Validators: []validator.Set{
-					setvalidator.SizeAtLeast(1),
-					uniqueGrantRolesValidator{},
 				},
 			},
 		},
@@ -235,7 +223,7 @@ func (r *tableGrantsResource) applyPlanData(ctx context.Context, plan *tableGran
 }
 
 // extractPlanData builds the spanneracl table identifier ("table" or
-// "schema.table") and one AuthoritativeBinding per grant block from plan.
+// "schema.table") and one AuthoritativeBinding per role in the grants map.
 func (r *tableGrantsResource) extractPlanData(ctx context.Context, plan *tableGrantsResourceModel) (
 	tableResourceID string,
 	bindings []*spanneracl.AuthoritativeBinding,
@@ -247,20 +235,15 @@ func (r *tableGrantsResource) extractPlanData(ctx context.Context, plan *tableGr
 		return
 	}
 
-	var grants []grantModel
+	var grants map[string][]string
 	diags.Append(plan.Grants.ElementsAs(ctx, &grants, false)...)
 	if diags.HasError() {
 		return
 	}
 	bindings = make([]*spanneracl.AuthoritativeBinding, 0, len(grants))
-	for _, g := range grants {
-		var privs []string
-		diags.Append(g.Privileges.ElementsAs(ctx, &privs, false)...)
-		if diags.HasError() {
-			return
-		}
+	for role, privs := range grants {
 		bindings = append(bindings, &spanneracl.AuthoritativeBinding{
-			Role:       g.Role.ValueString(),
+			Role:       role,
 			Privileges: privs,
 		})
 	}
@@ -268,7 +251,7 @@ func (r *tableGrantsResource) extractPlanData(ctx context.Context, plan *tableGr
 	return
 }
 
-// Read refreshes the grant blocks from the table's current table-level
+// Read refreshes the grants map from the table's current table-level
 // privileges, so grants added or revoked outside Terraform show up as drift.
 func (r *tableGrantsResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
 	var state tableGrantsResourceModel
@@ -313,8 +296,8 @@ func (r *tableGrantsResource) Read(ctx context.Context, req resource.ReadRequest
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-// Update reconciles the table's grants to the new plan. Only the grant blocks
-// can change in place: table and schema force replacement.
+// Update reconciles the table's grants to the new plan. Only grants can change
+// in place: table and schema force replacement.
 func (r *tableGrantsResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan tableGrantsResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
@@ -350,8 +333,8 @@ func (r *tableGrantsResource) Delete(ctx context.Context, req resource.DeleteReq
 }
 
 // ImportState imports the grants on an existing table. The import ID is the
-// table identifier: "table" or "schema.table". The table must already have at
-// least one grant, since the resource requires at least one grant block.
+// table identifier: "table" or "schema.table". A table with no grants imports
+// with an empty grants map.
 func (r *tableGrantsResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	id := req.ID
 	tableGrantModel, err := tableGrantsFromImportID(id)
@@ -362,10 +345,6 @@ func (r *tableGrantsResource) ImportState(ctx context.Context, req resource.Impo
 	permissionMap, err := r.client.GetAllRolePermissionsPerId(ctx, id, "TABLE")
 	if err != nil {
 		resp.Diagnostics.AddError("Error Importing Table Grants", err.Error())
-		return
-	}
-	if len(permissionMap) == 0 {
-		resp.Diagnostics.AddError("No Grants Found to Import", fmt.Sprintf("No grants were found on %q. Only identifiers with existing grants can be imported.", id))
 		return
 	}
 	grants, diags := grantPermissionMapToGrants(ctx, permissionMap)
@@ -430,7 +409,7 @@ func tableGrantsFromImportID(id string) (tg tableGrantsResourceModel, err error)
 	tg.Table = types.StringValue(parsed.ResourceName)
 	tg.Schema = schema
 	// Filled in by the Read that follows the import.
-	tg.Grants = types.SetNull(grantObjectType)
+	tg.Grants = types.MapNull(grantsElementType)
 	tg.ColumnLevelGrants = types.SetNull(types.StringType)
 	return tg, nil
 }

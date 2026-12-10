@@ -60,9 +60,8 @@ resource "spanner_role" "reader" {
 resource "spanner_table_grants" "orders" {
   table = "orders"
 
-  grant {
-    role       = spanner_role.reader.name
-    privileges = ["SELECT"]
+  grants = {
+    (spanner_role.reader.name) = ["SELECT"]
   }
 }
 
@@ -140,8 +139,8 @@ gcloud spanner databases execute-sql my-database \
 ## Don't Mix `spanner_table_grants` and `spanner_grant` on One Table
 
 Use either `spanner_table_grants` or `spanner_grant` resources for a given table, never both.
-`spanner_table_grants` owns every grant on its table and revokes any grant not in its `grant`
-blocks - including grants made by `spanner_grant` resources on the same table, and all column-level
+`spanner_table_grants` owns every grant on its table and revokes any grant not in its `grants`
+map - including grants made by `spanner_grant` resources on the same table, and all column-level
 grants. The two resources race: within one apply, whichever runs last decides which grants remain,
 and Terraform doesn't order them, so the outcome can differ from run to run. Afterwards they keep
 undoing each other, so every plan shows changes again.

@@ -59,10 +59,20 @@ func (c *Client) GetRole(ctx context.Context, roleName string) (Role, error) {
 	return role, nil
 }
 
+// ValidateRoleName reports whether name is a valid database role name:
+// non-empty, letters, digits and underscores only. Exported so callers can
+// check a role name before any network call, e.g. at plan time.
+func ValidateRoleName(name string) error {
+	if err := validateIdentifier(name); err != nil {
+		return fmt.Errorf("invalid role name %q: %w", name, err)
+	}
+	return nil
+}
+
 // CreateRole creates a new database role.
 func (c *Client) CreateRole(ctx context.Context, role Role) error {
-	if err := validateIdentifier(role.Name); err != nil {
-		return fmt.Errorf("invalid role name %q: %w", role.Name, err)
+	if err := ValidateRoleName(role.Name); err != nil {
+		return err
 	}
 
 	return c.updateDatabaseDdl(ctx, fmt.Sprintf("CREATE ROLE `%s`", role.Name))
@@ -70,8 +80,8 @@ func (c *Client) CreateRole(ctx context.Context, role Role) error {
 
 // DeleteRole drops a database role.
 func (c *Client) DeleteRole(ctx context.Context, role Role) error {
-	if err := validateIdentifier(role.Name); err != nil {
-		return fmt.Errorf("invalid role name %q: %w", role.Name, err)
+	if err := ValidateRoleName(role.Name); err != nil {
+		return err
 	}
 
 	return c.updateDatabaseDdl(ctx, fmt.Sprintf("DROP ROLE `%s`", role.Name))

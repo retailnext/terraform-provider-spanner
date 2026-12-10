@@ -1,0 +1,45 @@
+---
+page_title: "{{.Type}} {{.Name}} - {{.ProviderName}}"
+subcategory: ""
+description: |-
+{{ .Description | plainmarkdown | trimspace | prefixlines "  " }}
+---
+
+# {{.Type}} {{.Name}}
+
+Authoritatively manages every privilege grant on one Spanner table, as part of
+[fine-grained access control (FGAC)](https://cloud.google.com/spanner/docs/fgac-about). The
+`grants` map, from role name to privileges, is the complete set of table-level privileges on the
+table: on every apply, any grant not listed is revoked and any listed grant that's missing is
+granted. Valid privileges are `SELECT`, `INSERT`, `UPDATE` and `DELETE` (uppercase).
+
+`grants = {}` declares that the table has no grants, and keeps it that way: any grant made on the
+table later shows up in the next plan and is revoked by the next apply. Destroying the resource
+also revokes every grant, but only once - afterwards nothing removes new grants.
+
+To key the map by a `spanner_role` resource, wrap the key in parentheses:
+`(spanner_role.reader.name) = ["SELECT"]`. A literal key such as `reader = ["SELECT"]` works too,
+but doesn't tell Terraform to create the role first, so the grant can fail if the role is created
+in the same apply.
+
+~> **Warning:** This resource owns *every* grant on the table. Grants created outside Terraform,
+grants managed by `spanner_grant` resources on the same table, and all column-level grants on the
+table are revoked on apply. Destroying this resource revokes every grant on the table, from every
+role. Don't combine it with `spanner_grant` resources targeting the same table.
+
+Changing `table` or `schema` forces replacement. If the table is dropped outside Terraform, the
+resource is removed from state on the next refresh.
+
+`table` and `schema` must use the same case the table and schema were created with. Spanner itself
+resolves these names case-insensitively, but this resource looks the table and its grants up in
+`INFORMATION_SCHEMA` by exact name, so `MyTable` doesn't match a table created as `mytable`.
+
+## Example Usage
+
+{{ tffile "examples/resources/spanner_table_grants/resource.tf" }}
+
+{{ .SchemaMarkdown | trimspace }}
+
+## Import
+
+{{ codefile "shell" "examples/resources/spanner_table_grants/import.sh" }}
